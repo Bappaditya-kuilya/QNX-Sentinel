@@ -1,0 +1,943 @@
+# QNX Sentinel — PRD
+
+**AI-assisted predictive failure detection + autonomous recovery on QNX OS 8.0**
+
+| Field | Value |
+|---|---|
+| Version | 1.0 (draft for build start) |
+| Date | 2026-12-14 |
+| Owner | Bappaditya Kuilya (team: `[fill]`) |
+| Event | QNX Global Hackathon, Project 2 "QNX Sentinel" (deadline: `[fill from rules]`) |
+| Status | Plan locked. Week-1 spikes may change tagged items. |
+| Source | Hackathon proposal PDF, pp. 6-9. QNX facts checked against SDP 8.0 docs (2026-12-14). |
+
+**Tags used below**
+
+| Tag | Meaning |
+|---|---|
+| `[V-nn]` | Unverified QNX behaviour. Must be proven in Week-1 spike. See §19. Fallback listed there. |
+| `[H]` | Hypothesis / initial tuning value. Measure, then report. Never promise. |
+| P0 / P1 / P2 | Must / should / could. |
+
+---
+
+## 0. Read this first (60 seconds)
+
+1. **Build:** 6 QNX processes on QEMU. Safety controller isolated from AI worker. HAM restarts AI worker. Host dashboard shows it live.
+2. **Win condition:** judge kills AI worker. Safety loop keeps running, zero missed deadlines (measured). AI service returns. Timeline shown with real numbers.
+3. **Differentiator:** AI proves value by **early-warning lead time** vs plain thresholds. Not by "we used ML".
+4. **Hard rule:** AI is advisory. It can only make system **more** conservative. Never less.
+5. **Honesty rule:** every number measured on QNX, repeated N≥30, test conditions printed. No microsecond promises.
+6. **First action today:** request QNX non-commercial licence. It is the critical path. (§13)
+
+---
+
+## 1. Brutal review of the proposal
+
+Proposal is good skeleton. These flaws would lose points. Each is fixed in this PRD.
+
+| # | Flaw in proposal | Why it hurts | Fix here |
+|---|---|---|---|
+| 1 | "AI-assisted" can be a rule-based detector. | Judges see decoration. | Isolation Forest, host-trained, exported to C++, parity-tested. Compared against threshold + EWMA baselines. Lead-time metric. (§10, §15) |
+| 2 | Safety is "independent" but nobody watches safety or HAM. | One more kill ends the demo story. | Plant dead-man timer + safety-death policy + HAM Guardian check. (§9.7, FR-14, FR-15) |
+| 3 | Heartbeat checks "process alive". | Worker can hang in inference and still heartbeat from another thread. | Progress-based heartbeat. Beat only after finishing an inference. (FR-9) |
+| 4 | Restart treated as recovery. | Restart ≠ service back. Proposal admits it, gives no definition. | Six timestamps T0..T5 defined. Report each. (§9.9) |
+| 5 | QEMU numbers presented as RTOS numbers. | Emulated timers. Noisy. Misleading. | Print env. Report distributions. Label "QEMU, not hardware". RPi stretch. (§15.3) |
+| 6 | Streamlit dashboard. | Rerun model flickers on live stream. Time sink. | FastAPI + WebSocket + one static page. Vendored JS. Works offline. (§12) |
+| 7 | Synthetic-data circularity. Model finds what generator made. | Inflated precision/recall. | Normal-only training. Unseen anomaly types in test. Seeds split by episode, not window. Baselines. (§10.3, §15.2) |
+| 8 | No security section. | QNX audience cares. Fault-injector is attack surface. | Threat model, privilege drop, authenticated IPC, injector gated at compile time. (§14) |
+| 9 | 4 weeks for: QNX learning + HAM + AI + dashboard + report. | Scope death. | P0/P1/P2 ladder, gates with kill criteria. (§16) |
+| 10 | HAM detects death only in some cases. | Docs: death detected for session-1 processes, abnormal terminations, and self-attached entities. Other cases silent. | Self-attach + launch from boot session. Prove in spike. `[V-03]` |
+| 11 | Safety claims. | "Medical/robotics safe" invites rejection. | Claims policy §4.3. Not certified. Demo of a pattern. |
+
+---
+
+## 2. Problem, vision, users
+
+**Problem.** Software processes fail. In robotics / industrial / medical, a non-critical analytics failure must not take the safety function down. Recovery must be observed, not assumed.
+
+**Vision.** Small, honest reference system on QNX that shows four things together: process isolation, AI-based early warning, automatic recovery via HAM, measured recovery behaviour.
+
+| User | Wants | Sentinel gives |
+|---|---|---|
+| Hackathon judge | Clear QNX use. Failure demo. Real numbers. | 5-min demo, recovery waterfall, campaign report. |
+| Embedded / safety engineer | Pattern to copy. | Monotonic-safety rule, progress heartbeat, dual liveness, FMEA. |
+| Future contributor | Run in 15 min. | One-command demo, documented setup, portable core with host tests. |
+
+---
+
+## 3. Goals
+
+| ID | Goal | Evidence |
+|---|---|---|
+| G1 | Safety function survives any AI-worker failure. | Zero safety deadline misses in S1-S5 campaigns. Trace screenshot. |
+| G2 | AI gives earlier warning than thresholds. | Lead-time distribution vs baseline on held-out test set. |
+| G3 | HAM detects and restarts AI worker automatically. | Campaign success rate with CI. |
+| G4 | Recovery time fully decomposed. | T0..T5 per run, p50/p95/max. |
+| G5 | Anyone can reproduce. | Clean-machine run from README. `env.json` captured. |
+| G6 | QNX is core, not a wrapper. | Native message passing, pulses, timers, shared mem, procmgr abilities, HAM, tracing. |
+
+## 4. Non-goals, success metrics, claims
+
+### 4.1 Non-goals
+
+| ID | Non-goal | Reason |
+|---|---|---|
+| NG1 | Safety certification (IEC 61508, ISO 26262, IEC 62304). | Needs process + qualified OS. SDP 8.0 evaluation is not that. |
+| NG2 | Real medical / robot hardware control. | Simulated plant only. |
+| NG3 | Fixed recovery-time promise (µs or ms). | Proposal itself forbids. Depends on config + target. |
+| NG4 | Deep-learning model on target. | Size, parity risk, no gain on this data. |
+| NG5 | Cloud, fleet, OTA update. | Out of 4 weeks. |
+| NG6 | Rust / Go on target in MVP. | §12 decision D1. |
+| NG7 | Custom BSP / bare-metal board bring-up. | Time sink. |
+| NG8 | Multi-node HAM (remote nodes). | Single node demo. |
+| NG9 | Pretty UI. | Correct, legible, offline. Done. |
+
+### 4.2 Success metrics (reported, not promised)
+
+| Metric | Definition | Target type |
+|---|---|---|
+| Recovery success rate | runs reaching T4 within harness timeout (10 s) / total, N≥30 per scenario | Report + Wilson 95% CI. Expect ≥29/30 `[H]`. Failures get root cause. |
+| Safety continuity | safety loop deadline misses during recovery window | Expect 0 `[H]`. Report max period jitter. |
+| Detection latency | T1−T0 | p50/p95/max |
+| Restart latency | T2−T0 | p50/p95/max |
+| Service restoration | T4−T0 | p50/p95/max |
+| Window precision / recall / FPR | labelled synthetic test set | Report per anomaly type. |
+| Early-warning lead time | hard-limit crossing time − first alert time, per episode | Report AI vs threshold vs EWMA. |
+| Inference latency on target | per-window compute time | p50/p99 |
+
+### 4.3 Claims policy (judges read this)
+
+- Say: "reference pattern", "measured on QEMU x86_64, SDP 8.0 build X".
+- Never say: "certified", "safe for medical use", "guaranteed recovery", "real-time proven".
+- Every number in slides has a row in `results/`. No orphan numbers.
+
+---
+
+## 5. Scope ladder
+
+| Pri | Item |
+|---|---|
+| **P0** | Scenario generator + replay feeder. AI worker (Isolation Forest, C++). Safety controller + state machine. HAM monitoring + restart of AI worker. `sentinelctl inject` (kill, segv, hang). Event log with T0..T5. Campaign harness (SSH). Host dashboard v0 (status, scores, events). README + report. |
+| **P1** | Progress heartbeat via HAM. Safety-death policy (restart into SAFE). Plant dead-man timer. Crash-loop quarantine. Kernel trace validation of one run. Baseline comparison (threshold, EWMA). Fuzzing of decoders. Recovery waterfall chart. |
+| **P2** | Real QNX telemetry as extra channels (CPU/mem via procfs). aarch64le build + run. Raspberry Pi target. Hash-chained event log. Flood (DoS) scenario. |
+
+**Cut order when late:** P2 bottom-up → dashboard polish (keep CLI) → quarantine → dead-man → baselines. **Never cut:** safety isolation, HAM restart, T0..T5 timestamps, honest report, README.
+
+---
+
+## 6. User flows
+
+### 6.1 Flow A — Normal run (clean start)
+
+```
+operator            host harness           QNX target
+   |  ./scripts/demo.sh   |                     |
+   |--------------------->| mkqnximage run      |
+   |                      |-------------------->| boot image
+   |                      | ssh deploy          |
+   |                      |-------------------->| sentinel-init: shm, perms, privs
+   |                      |                     | ham starts; sentinel-hamcfg attaches entities
+   |                      |                     | safety -> ai -> bridge -> feeder start
+   |  open dashboard      |<--------------------| telemetry (JSONL/TCP)
+   |<---------------------|                     | mode=NORMAL ai_health=OK
+```
+
+### 6.2 Flow B — Early warning (value of AI)
+
+```
+feeder: drift scenario starts (bearing temp rising slowly)
+ai    : score crosses threshold at t_a        -> advisory to safety
+safety: k-of-m rule met -> mode=ALERT -> derate actuator 50%
+...
+plant : temp would reach hard limit at t_h    (threshold baseline alarms here)
+report: lead_time = t_h - t_a  (positive = AI earlier)
+```
+
+### 6.3 Flow C — Failure injection (the demo)
+
+```
+judge/harness        sentinelctl        HAM           safety          ai worker
+  | inject kill-ai ------>|                              |               |
+  |                       | T0 stamp, SIGKILL ------------------------->X dies
+  |                       |               | CONDDEATH     |
+  |                       |               | T1 stamp (execute action) -> event log
+  |                       |               | restart action |
+  |                       |               |--------------------------> new pid, T2 at main()
+  |                       |                                |           load model, T3 ready
+  |                       |                                |<--advisory-- first valid score = T4
+  | dashboard: ai_health LOST -> OK ; safety loop never stalled
+```
+
+### 6.4 Flow D — Other failure paths
+
+| Case | Trigger | Expected system behaviour |
+|---|---|---|
+| Hang | `inject hang-ai` | Progress heartbeat missed → HAM restart. Safety sees advisory timeout first → ai_health=LOST, mode unchanged. |
+| Segfault | `inject segv-ai` | Core via dumper → CONDABNORMALDEATH path. Restart. |
+| Crash loop | `inject crashloop-ai` | After R restarts / window → QUARANTINED. Safety stays rules-only. Dashboard says so. |
+| Hard limit | scenario spike | Safety → SAFE (latched), actuator 0, no AI needed. Operator RESET after clear. |
+| Sensor silence | feeder stopped | Frame timeout → SAFE. |
+| Safety dies | `inject kill-safety` (P1) | Plant dead-man → plant goes safe by itself. HAM restarts safety → boots into SAFE until RESET. |
+| Bad model file | corrupt `model.bin` | AI refuses to start, logs reason. Safety unaffected. ai_health=LOST. |
+
+---
+
+## 7. Functional requirements
+
+| ID | Pri | Requirement | Acceptance |
+|---|---|---|---|
+| FR-1 | P0 | Scenario generator creates repeatable normal + anomalous multi-channel data with labels from a seed. | Same seed → byte-identical file (hash match). |
+| FR-2 | P0 | Feeder replays scenario at fixed rate (100 Hz `[H]`) and never blocks on AI. | Kill AI mid-run: feeder period unaffected (measured). |
+| FR-3 | P0 | AI worker computes window features and anomaly score, sends advisory to safety. | Output within ε of Python on golden vectors. |
+| FR-4 | P0 | Safety controller evaluates hard limits on raw frames itself. | Limit breach → SAFE with AI process absent. |
+| FR-5 | P0 | Safety state machine per §9.6. All transitions logged with reason. | Unit tests cover every edge. |
+| FR-6 | P0 | AI advisory can only escalate (NORMAL→ALERT→SAFE), never relax a limit or clear SAFE. | Property test: no input sequence from AI lowers severity. |
+| FR-7 | P0 | HAM monitors AI worker, restarts on death. `[V-03]` | Kill -9 → new PID within harness timeout. |
+| FR-8 | P0 | `sentinelctl inject {kill-ai,segv-ai,hang-ai}`; gated by build flag. | Absent in release build (symbol check). |
+| FR-9 | P1 | AI emits HAM heartbeat only after completing an inference. `[V-04]` | Hang injection → heartbeat-missed condition fires. |
+| FR-10 | P0 | Every process writes timestamped events to shared event ring (CLOCK_MONOTONIC ns). | Events from all processes ordered in one JSONL. |
+| FR-11 | P0 | T0..T5 recorded per injection. | Harness computes all deltas. |
+| FR-12 | P0 | Bridge streams telemetry to host over TCP. One-way. | Dashboard shows live data within 1 s. |
+| FR-13 | P0 | Dashboard: process table, mode badge, score + threshold chart, sensor traces, event log. | Visible in demo. |
+| FR-14 | P1 | Plant simulator has dead-man: no safety heartbeat within `T_dm` → plant output 0. | Kill safety → actuator 0 without safety. |
+| FR-15 | P1 | Safety restarted by HAM boots into SAFE until operator RESET. | Verified by test S6. |
+| FR-16 | P1 | Crash-loop guard: >R restarts in W s → AI QUARANTINED. | S5 passes. |
+| FR-17 | P1 | Baselines (threshold, EWMA) run in evaluation. | Lead-time table has 3 rows. |
+| FR-18 | P0 | `run_campaign` repeats scenario N times, writes CSV + report + `env.json`. | One command, no manual steps. |
+| FR-19 | P1 | Recovery waterfall chart from one run. | Image in report. |
+| FR-20 | P2 | Optional real telemetry channels (CPU, mem). | Toggle in config. |
+
+## 8. Non-functional requirements
+
+| ID | Requirement | Value |
+|---|---|---|
+| NFR-1 | Safety loop period | 10 ms `[H]`. Record jitter. Report misses vs 2 ms processing budget. |
+| NFR-2 | Safety memory | No heap allocation after init. `mlockall`. |
+| NFR-3 | Safety code size | < 2 kLOC, reviewed line by line. |
+| NFR-4 | AI inference | ≤ 1 ms/window on target `[H]`. Measure. |
+| NFR-5 | Build | Clean checkout → image + binaries in one script. |
+| NFR-6 | Reproducibility | Fixed seeds, pinned deps, hashed artefacts, `env.json`. |
+| NFR-7 | Offline demo | No CDN, no internet at demo time. |
+| NFR-8 | Warnings | `-Wall -Wextra -Wconversion -Werror` on all target code. |
+| NFR-9 | Portability | Core logic builds and tests on host without QNX. |
+| NFR-10 | Observability | Every state change has reason code + timestamp. |
+
+---
+
+## 9. Architecture
+
+### 9.1 Principles
+
+| # | Principle | Consequence |
+|---|---|---|
+| P1 | Dependency arrows point **toward** safety, never away. | Safety never calls AI. AI death cannot block safety. |
+| P2 | AI is advisory and monotonic. | AI can raise severity only. |
+| P3 | Two independent liveness paths for AI. | HAM (restart) + safety advisory timeout (policy). Neither trusts the other. |
+| P4 | Nothing blocks on something lower-priority. | Feeder uses shared-memory ring + pulse, not blocking send, toward AI. |
+| P5 | Portable core, thin QNX shell. | Logic unit-tested on host. QNX layer small and reviewed. |
+| P6 | Measure on target clock only. | All timestamps `CLOCK_MONOTONIC` on QNX. Host never times recovery. |
+| P7 | Fail to a defined state. | Every failure maps to a row in §9.10 FMEA. |
+
+### 9.2 Context
+
+```
+ HOST PC (Linux)                                    QNX OS 8.0 TARGET (QEMU x86_64 / aarch64le)
++---------------------------+                      +----------------------------------------------+
+| datagen + train (Python)  |--model.bin,scenarios->| /opt/sentinel/{bin,model,scenarios}          |
+| harness (SSH, campaigns)  |==== ssh (key auth) ==>| sentinelctl (inject/status)  [dev only]      |
+| dashboard (FastAPI + WS)  |<=== TCP JSONL ========| bridge (telemetry out, one-way)              |
+| reports, plots            |                      |                                              |
++---------------------------+                      |  ham + guardian  <--monitors--  ai, safety   |
+                                                   |  feeder -> ai -> safety -> plant             |
+                                                   +----------------------------------------------+
+```
+
+### 9.3 Processes
+
+| Process | Role | Language | UID | Prio / policy `[H]` | Monitored by HAM |
+|---|---|---|---|---|---|
+| `sentinel-init` | Create shm objects, set perms, drop privileges, exit. | C++ | root → exits | n/a | no |
+| `ham` (+ Guardian) | QNX supervisor. | QNX | root | QNX default | Guardian `[V-06]` |
+| `sentinel-hamcfg` | Connect HAM, define entities/conditions/actions, exit. | C++ (libham) | root | normal | no |
+| `sentinel-safety` | Hard limits, state machine, derate/SAFE, own timers. | C++17 safety subset | `snt_safety` | FIFO 50 (ctl thread), FIFO 30 (advisory thread) | P1: restart → boot SAFE |
+| `sentinel-feeder` | Replay scenario, write ring, send frames to safety. | C++ | `snt_feed` | FIFO 40 | optional |
+| `sentinel-ai` | Window features, Isolation Forest, advisory out, heartbeat. | C++17 | `snt_ai` | RR 10 | **P0: restart** |
+| `sentinel-plant` (P1) | Simulated actuator + dead-man. | C++ | `snt_plant` | FIFO 45 | no |
+| `sentinel-bridge` | Drain event ring + telemetry to host TCP. | C++ | `snt_bridge` | RR 8 | restart (non-critical) |
+| `sentinelctl` | CLI: status, inject, reset. Dev-gated. | C++ | root (SSH) | n/a | no |
+| `sentinel-mark` | Tiny helper run by HAM execute-action to stamp T1. | C++ | root | high | n/a |
+
+Priority numbers are starting values. Tune in W3 with trace evidence. Note QNX server threads inherit client priority on message receive; safety uses a **separate low-priority advisory thread** so a low-priority AI client can never run inside the control thread. `[V-07]`
+
+### 9.4 IPC map
+
+```
+feeder --(MsgSend, reply immediate)--------------> safety.ctl   raw frames (critical path)
+feeder --(shm SPSC ring write + MsgSendPulse)----> ai           frames + wake
+ai     --(MsgSend with TimerTimeout)-------------> safety.adv   advisory {seq, score, ts, crc}
+safety --(atomic shared state, shm read-only)----> bridge       mode, ai_health, counters
+safety --(heartbeat pulse)----------------------> plant        dead-man (P1)
+all    --(lock-free event ring in shm)-----------> bridge       events
+ham    --(execute action)------------------------> sentinel-mark   T1 stamp
+```
+
+| Rule | Reason |
+|---|---|
+| Safety never `MsgSend`s to AI, bridge, or feeder. | P1. |
+| AI → safety send is bounded with `TimerTimeout`. | AI cannot hang on a stuck safety thread; AI death mid-send is handled by kernel unblock. |
+| Safety receives validate `_msg_info` (pid, uid) against expected UID. | Authenticated IPC. §14. |
+| Every message: magic, version, length, seq, CRC32. | Reject malformed. Fuzz target. |
+| Ring overflow: drop oldest, count drops, report. | Feeder never stalls. |
+| Names via `name_attach` / `name_open`. | Native QNX. `[V-08]` confirm per-name permission options. |
+
+### 9.5 Data flow
+
+```
+scenario.bin ->feeder-> frame(t,5ch) -+-> safety.ctl : hard limits, frame timeout
+                                      +-> ring -> ai : window(100) stride(10)
+                                                      features(<=40) -> IForest score
+                                                      -> advisory ->safety.adv
+safety: mode, derate -> plant (actuator cmd) ; telemetry -> bridge -> host
+```
+
+Channels `[H]` (simulated pump-motor drive): `current_A`, `vibration_rms_g`, `bearing_temp_C`, `speed_rpm`, `pressure_kPa`. Simple coupled first-order model so cross-channel relations exist.
+
+### 9.6 Safety state machine
+
+Two orthogonal variables. Keeps AI health out of the safety mode.
+
+| Variable | Values |
+|---|---|
+| `mode` | `BOOT`, `NORMAL`, `ALERT`, `SAFE` |
+| `ai_health` | `OK`, `LOST`, `QUARANTINED` |
+
+| From | To | Condition (all `[H]` tunables in `safety.conf`) |
+|---|---|---|
+| BOOT | NORMAL | Config CRC ok, self-test ok, ≥ N valid frames. |
+| BOOT | SAFE | Boot after HAM restart of safety (P1), or any self-test fail. |
+| NORMAL | ALERT | Score ≥ θ in ≥ k of last m advisories (k=3, m=5). |
+| ALERT | NORMAL | Score < θ_clear for n consecutive advisories (n=20). Hysteresis. |
+| ALERT | SAFE | ALERT held > T_alert (10 s). |
+| any | SAFE | Hard-limit breach debounced d frames (d=3), or frame timeout > T_sensor (50 ms), or internal fault. |
+| SAFE | NORMAL | **Only** operator `RESET` and all channels in-range for T_clear. Never from AI. |
+| ai_health OK | LOST | No valid advisory for T_ai (500 ms). |
+| LOST | OK | n_ok (10) consecutive valid advisories after restart. |
+| LOST | QUARANTINED | >R restarts in W s (P1). |
+
+Rules: `ai_health` change **never** changes `mode` by itself (non-critical service). Rules-only operation continues. ALERT derates actuator to 50% `[H]`. SAFE sets actuator 0, latched.
+
+### 9.7 Defence in depth for the safety path
+
+| Layer | Protects against | How |
+|---|---|---|
+| Separate process + UID | AI memory corruption | MMU isolation, no writable shared mem from AI. |
+| Own raw-frame path | AI lying or dead | Limits checked without AI. |
+| Monotonic advisory | AI wrong | Can only tighten. |
+| Advisory timeout | AI hang | ai_health LOST in 500 ms `[H]`. |
+| HAM restart | AI death | Auto restart. |
+| Plant dead-man (P1) | Safety death | Plant self-safes. |
+| Boot-into-SAFE (P1) | Safety restart with unknown state | Needs operator RESET. |
+| Guardian (HAM) | HAM death | Guardian restarts HAM `[V-06]`. |
+
+### 9.8 HAM design
+
+Entities, conditions, actions. Names from SDP 8.0 HAM API reference (`<ha/ham.h>`, link `libham`).
+
+| Entity | Condition | Actions in order |
+|---|---|---|
+| `ai-worker` | `CONDDEATH` | `ham_action_execute` → `sentinel-mark detect` (T1). `ham_action_restart` → `sentinel-ai`. |
+| `ai-worker` | `CONDABNORMALDEATH` | Same, plus keep core (needs `dumper` running `[V-05]`). |
+| `ai-worker` | `CONDHBEATMISSEDHIGH` | Mark T1. Restart (kill then restart). |
+| `ai-worker` | `CONDHBEATMISSEDLOW` | Log only. Early hint. |
+| `safety` (P1) | `CONDDEATH` | Mark. Restart with `--boot-safe`. |
+| `bridge` | `CONDDEATH` | Restart. |
+
+Details to honour (from docs):
+- Death is detected for session-1 processes, abnormal terminations, and **self-attached** entities. AI worker uses `ham_attach_self` and is launched from the boot session. `[V-03]`
+- `HREARMAFTERRESTART` is off by default for death conditions. Re-arm or recreate after restart, or second kill goes unnoticed. **Test kill twice.** `[V-09]`
+- `HCONDNOWAIT` on detection conditions. No slow waitfor before T1 stamp.
+- `ham_action_execute` before restart adds latency. Measure observer effect (run campaign with and without stamp helper, report both). 
+- Heartbeat emitted **from the inference loop** after each completed window. Not from a side thread.
+
+### 9.9 Timestamps and recovery definition
+
+| Stamp | Meaning | Taken by |
+|---|---|---|
+| T0 | Injection issued (just before kill syscall) | `sentinelctl` |
+| T1 | HAM detected, action fired | `sentinel-mark` via HAM execute action |
+| T2 | New process reached `main()` | `sentinel-ai` first line |
+| T3 | Model loaded, heartbeat re-attached | `sentinel-ai` |
+| T4 | Safety accepted first valid advisory (**service restored**) | `sentinel-safety` |
+| T5 | n_ok valid advisories, `ai_health=OK` | `sentinel-safety` |
+
+Reported: detection = T1−T0, **process restart** = T2−T0, **service restoration** = T4−T0, full health = T5−T0. All from one clock. Host adds nothing.
+
+Ground truth check (P1): capture kernel trace (QNX System Analysis Toolkit / tracelogger `[V-10]`) for 3 runs. Compare kernel death/create events with app stamps. Report difference.
+
+### 9.10 Failure modes (FMEA-lite)
+
+| ID | Failure | Effect | Detection | Response | Residual |
+|---|---|---|---|---|---|
+| F1 | AI killed | No advisories | HAM; safety timeout | Restart; LOST→OK | Early warning gap during outage |
+| F2 | AI hangs | No advisories, alive | Heartbeat + timeout | Kill + restart | Same |
+| F3 | AI wrong score (false +) | Needless ALERT | n/a | Derate only, hysteresis | Availability loss |
+| F4 | AI wrong score (false −) | Missed early warning | Baseline compare | Hard limits still catch | Lead time lost |
+| F5 | AI crash loop | Restart storm | Restart counter | QUARANTINED | Rules-only |
+| F6 | Safety killed | No limits | HAM; plant dead-man | Plant safe; restart into SAFE | Short unprotected window `[H]`, measured |
+| F7 | HAM dies | No restarts | Guardian | Guardian restarts HAM | Window without restarts |
+| F8 | Feeder dies | No frames | Frame timeout | SAFE | Availability loss |
+| F9 | Message flood to safety | CPU starve | Rate counter | Drop, high prio on ctl thread | Test S8 (P2) |
+| F10 | Corrupt model | Bad scores | CRC/magic/bounds | AI refuses start | LOST |
+| F11 | Event ring full | Lost metrics | Drop counter | Report drops | Metrics gap flagged |
+| F12 | Clock anomaly | Bad timings | Monotonic check | Discard run | Logged |
+
+---
+
+## 10. System design
+
+### 10.1 Repo-level components
+
+```
+core/   (portable C++17, no QNX headers)   features, iforest eval, state machine, codecs, CRC, config parser
+qnx/    (thin shell)                       ipc, timers, shm, pulses, ham, procmgr abilities, logging
+apps/   safety  ai  feeder  plant  bridge  ctl  hamcfg  init  mark
+host/   datagen  train  dashboard  harness  report
+```
+
+Core builds with host `g++`/`clang++` for unit tests + sanitizers. QNX shell built with `qcc`.
+
+### 10.2 Scenario format
+
+| Field | Notes |
+|---|---|
+| Header | magic, version, seed, rate_hz, channels, n_frames, SHA-256 of body |
+| Frame | `t_ms u32`, 5 × `float32` |
+| Labels sidecar | per-frame anomaly id + episode id + onset frame |
+| Anomaly types | A1 spike burst, A2 slow drift, A3 stuck-at, A4 variance rise, A5 oscillation/freq shift, A6 sensor decoupling |
+
+Generator is the only source of truth. Python writes files. Target only reads. No generator on target (no drift between two implementations).
+
+### 10.3 Dataset protocol (anti-leakage)
+
+| Split | Content | Rule |
+|---|---|---|
+| train | normal only, seeds 1..S | One-class training. |
+| val | normal + A1-A4 | Threshold θ tuned for window FPR ≤ 1% `[H]`. |
+| test | normal + A1-A6 | **A5, A6 unseen** in train and val. Different seeds. |
+
+Split by **episode/seed**, never by window. Overlapping windows from one episode never cross splits.
+
+### 10.4 Features and model
+
+| Item | Choice | Why |
+|---|---|---|
+| Window | 100 frames (1 s), stride 10 | Fast reaction, cheap. `[H]` |
+| Features | per channel: mean, std, min, max, OLS slope, RMS of first difference; plus 3 cross-channel correlations. ≤ 40 total. | Interpretable. Catches drift, variance, stuck-at, decoupling. |
+| Model | scikit-learn `IsolationForest`, ≤ 50 trees, `max_samples` 256, normal-only | Unsupervised. Handles unseen types. Trees export to flat arrays. |
+| Export | Per node: feature, threshold, left, right. Leaf value = depth + c(n_leaf). Score = −2^(−E[h]/c(ψ)). | Matches sklearn `score_samples`. |
+| Deploy | `model.bin` (header, version, CRC32, arrays) + `golden_vectors.bin` | No library on target. |
+| Parity test | C++ score vs sklearn on golden vectors, |Δ| ≤ 1e-5 `[H]` | Host CI + target run. |
+| Baselines | (a) raw hard-limit threshold, (b) EWMA residual per channel | Proves AI adds value or says it does not. |
+
+If IF does not beat baselines on lead time: say so in report. Honest negative result beats fake win.
+
+### 10.5 Message definitions (sketch)
+
+| Message | Fields |
+|---|---|
+| `Frame` | hdr, `t_ns`, `ch[5]` |
+| `Advisory` | hdr, `seq`, `window_end_t_ns`, `score`, `model_id`, `infer_us` |
+| `Control` | hdr, `cmd` (RESET, STATUS), auth token (dev) |
+| `Event` | `t_ns`, `pid`, `src`, `code`, `arg` |
+| Telemetry JSONL | `{"v":1,"t_ns":..,"type":"state|score|frame|event","..."}` |
+
+### 10.6 Host components
+
+| Component | Tech | Notes |
+|---|---|---|
+| datagen | Python 3.11, NumPy | Seeded `numpy.random.Generator`. |
+| train | scikit-learn, pandas | Writes `model.bin`, thresholds, golden vectors, eval JSON. |
+| dashboard | FastAPI + WebSocket, static HTML + vendored uPlot | Binds `127.0.0.1`. |
+| harness | Python + `ssh`/`scp` (key auth) | Runs campaigns, collects JSONL. |
+| report | pandas, matplotlib | CSV + `report.md` + waterfall PNG. |
+
+### 10.7 Dashboard panels
+
+| Panel | Content |
+|---|---|
+| Status strip | `mode`, `ai_health`, restart count, safety loop jitter |
+| Processes | name, pid, state, last heartbeat age, restarts |
+| Anomaly | score vs θ, ALERT shading |
+| Sensors | 5 traces |
+| Events | live log with reason codes |
+| Recovery | last T0..T5 waterfall |
+| Campaign | table from latest report |
+
+---
+
+## 11. Workflow
+
+### 11.1 Dev loop
+
+```
+edit core/ -> host unit tests (ms)  -> edit qnx/ -> qcc build -> deploy via scp -> run on QEMU -> events JSONL -> inspect
+```
+
+| Stage | Command (names final in repo) | Gate |
+|---|---|---|
+| Env check | `scripts/check_env.sh` | SDP sourced, `mkqnximage`, QEMU, python ok |
+| Host tests | `make test-host` | green + sanitizers |
+| Train | `make model` | parity file updated, hashes printed |
+| Build target | `make target ARCH=x86_64` | `-Werror` clean |
+| Image | `scripts/mkimage.sh` | boots, SSH works |
+| Deploy | `scripts/deploy.sh` | binaries + model on target |
+| Demo | `scripts/demo.sh` | one command, clean start |
+| Campaign | `make campaign SCEN=S1 N=30` | `results/<date>/` |
+
+### 11.2 Git
+
+| Rule | Detail |
+|---|---|
+| Branches | `main` always demoable. Feature branches, squash merge. |
+| Commits | Conventional. No co-author trailers. No tool credit anywhere. |
+| Tags | `gate-g1`..`gate-g4`, `demo-v1`. |
+| Large files | Models and scenarios regenerated from seed. Commit hashes, not blobs. |
+| QNX files | **Never commit** SDP binaries, headers, images, licence files. Scripts + instructions only. |
+
+### 11.3 CI
+
+GitHub-hosted CI cannot hold the SDP. So CI covers: host unit tests (core), sanitizers, `clang-tidy`, `cppcheck`, Python lint/tests, model parity (host side), decoder fuzz (short). Target build + campaign run locally, results committed as artefacts. State this in README.
+
+### 11.4 Definition of done (per feature)
+
+1. Requirement ID in commit message.
+2. Unit test in `core/` where logic exists.
+3. Runs on QNX target, evidence in `results/` or trace.
+4. Failure path tested, not only happy path.
+5. Docs updated: README / FMEA row / verification register.
+
+---
+
+## 12. Tech stack and decisions
+
+| ID | Decision | Choice | Rejected | Why |
+|---|---|---|---|---|
+| D1 | Target language | **C++17**, safety subset. `qcc` toolchain. | Rust, Go | HAM API is C (`libham`), QNX examples are C/C++. Rust SDP 8.0 targets (`aarch64-unknown-qnx`, `x86_64-pc-qnx`) are community-maintained platform-support targets, not QNX-supported. `[V-11]` Go has no QNX target. Judges want native QNX. |
+| D2 | Rust anywhere? | Host-side only if wanted. Not planned. | Rust on target | Time-boxed spike allowed only if G1 passes early. Never on safety path. |
+| D3 | Architecture | **x86_64 QEMU first** if host is x86 with KVM. **aarch64le first** if host is Apple Silicon / ARM Linux. Both must build from same tree. | ARM-only, x86-only | Emulated cross-arch QEMU is slow (QNX community notes aarch64le on x86 is emulated). Fast loop > purity. ARM matches real robotics boards. |
+| D4 | Physical target | Raspberry Pi as P2 stretch. `[V-15]` | Mandatory hardware | Check hackathon rules first. |
+| D5 | Build | CMake + QNX toolchain file; fallback plain Makefile calling `qcc`. `[V-11]` | QNX recursive make only | Host tests need CMake anyway. |
+| D6 | IPC | Native: message passing, pulses, `TimerTimeout`, shm + atomics. | POSIX mqueue, sockets | Shows QNX. Priority-aware. |
+| D7 | Supervision | **HAM** + app-level advisory timeout. | Own supervisor only; QPLMS | Proposal names HAM. QPLMS (Process Launch and Monitor Service) is noted as alternative, out of scope. |
+| D8 | Model | Isolation Forest → flat arrays → C++ eval. | NN, LSTM, rule-only | Small, parity-testable, unsupervised. |
+| D9 | Host language | Python 3.11 | Go/Rust host | Speed of work. |
+| D10 | Dashboard | FastAPI + WS + static page + vendored uPlot | Streamlit, React | No build step, offline, smooth stream. |
+| D11 | Telemetry | JSON Lines over TCP, one-way | gRPC, MQTT | No deps on target. `snprintf` only. |
+| D12 | Control | SSH only (key auth) | Custom control port | No new attack surface. |
+| D13 | Config | `key=value` file with CRC | TOML/YAML on target | No parser dependency. |
+| D14 | Unit test | doctest or Catch2 (host), pytest | gtest | Header-only, light. |
+| D15 | IDE | VS Code + QNX Toolkit, or CLion. Momentics IDE optional. | n/a | User choice. |
+
+---
+
+## 13. System requirements
+
+### 13.1 Host
+
+| Item | Minimum | Recommended |
+|---|---|---|
+| OS | Ubuntu 22.04 or 24.04 (documented for QEMU quick-start target image). Windows host exists for SDP; QEMU flow less documented. | Ubuntu 24.04 LTS |
+| CPU | 4 cores, virtualization on (KVM) | 8 cores |
+| RAM | 12 GB | 16 GB |
+| Disk | 40 GB free | 80 GB SSD |
+| Packages | QEMU, libvirt bits, bridge-utils, Python 3.11, git, build-essential, clang-tidy, cppcheck | Per QSTI guide |
+| Network | Needed for install only. Demo runs offline. | |
+
+macOS host: not confirmed in docs checked. Treat unsupported until `[V-01]` proves otherwise. Use Linux VM/dual boot/cloud Linux if needed.
+
+### 13.2 Target (QEMU image)
+
+| Item | Value |
+|---|---|
+| Image | `mkqnximage --type=qemu --arch=<x86_64|aarch64le> --ssh-ident=<pubkey> --ram=2G --cpu=4 ...` |
+| Needed on image | `ham`, `libham`, `dumper`, `sshd`, tracing tools. If missing, add via image customisation. `[V-03][V-05][V-10]` |
+| Network | libvirt bridge (`virbr0`) as in SDP helper `check-net` |
+
+### 13.3 Accounts and licence (do today)
+
+1. myQNX account.
+2. Free non-commercial SDP 8.0 licence (qnx.com/getqnx). Evaluation licence is an alternative. **Approval time unknown. Start now.**
+3. QNX Software Center → install SDP 8.0.
+4. Read licence text: hackathon use, publishing results, redistributing scripts. `[V-14]`
+
+### 13.4 Day-0 checklist
+
+| # | Action | Done when |
+|---|---|---|
+| 1 | Request licence | Email/portal confirms |
+| 2 | Read hackathon rules | Deadline, physical device rule, team size, judging criteria noted in §20 |
+| 3 | Install SDP | `source ~/qnx800/qnxsdp-env.sh; which qcc mkqnximage` |
+| 4 | Boot QEMU target | SSH works key-only |
+| 5 | Hello world cross-built + run | Prints on target |
+| 6 | Create repo | Layout §18 |
+
+---
+
+## 14. Security
+
+### 14.1 Assets and trust boundaries
+
+| Asset | Why it matters |
+|---|---|
+| Safety controller integrity | Core claim. |
+| Safety config + limits | Wrong limit = wrong safety. |
+| Event log | Source of every reported number. |
+| Model file | Bad model = bad advisories. |
+| Host keys / QNX licence | Access + legal. |
+
+Boundaries: host↔target (SSH, TCP), AI worker↔safety, root↔unprivileged UIDs, build supply chain.
+
+### 14.2 Threats and controls
+
+| ID | Threat | Control | Verify |
+|---|---|---|---|
+| S1 | Spoofed frame/advisory to safety | Check `_msg_info` pid/uid on every receive. Per-channel allowed UID. Seq + CRC. | Test with wrong-UID client. |
+| S2 | AI worker corrupts shared memory | Ring writable only by feeder. AI maps read-only. Safety state shm read-only to all others. | Negative test: AI write attempt faults. |
+| S3 | Compromised AI escalates | Non-root UID. Drop abilities with `procmgr_ability()` after init. rlimits on memory. No spawn. | `[V-13]` review abilities list. |
+| S4 | Fault injector abused | Compiled only with `-DSENTINEL_FAULT_INJECTION`. Root-only via SSH. Release build has no symbols. | `nm`/strings check in CI step. |
+| S5 | Model tampering | Magic, version, bounds on every index, CRC32, SHA-256 vs manifest. Refuse start on mismatch. | Corrupt-model test S9. |
+| S6 | Bridge as attack path | One-way. Binds VM interface. Never parses inbound bytes. Length-capped output. | Port scan + send garbage test. |
+| S7 | Message flood | Bounded queues, drop counters, ctl thread higher priority than advisory thread. | S8 (P2). |
+| S8 | SSH weak auth | Key-only. ed25519. Key out of repo. | Config review. |
+| S9 | Log repudiation | Append-only ring, monotonic seq per source. P2: hash chain. | Seq gap detector. |
+| S10 | Dashboard exposure | Bind `127.0.0.1`. No eval. No CDN. | Config review. |
+| S11 | Dependency supply chain | Pin Python deps with hashes. SBOM (CycloneDX). Two-week-old-versions rule for new packages. | CI step. |
+| S12 | Secrets in git | `gitleaks` in CI. `.gitignore` for keys, licence, SDP paths. | CI. |
+
+Follow QNX System Security Guide and "Process privileges" chapter of the Programmer's Guide.
+
+### 14.3 Secure coding rules (target)
+
+| Rule |
+|---|
+| No heap after init in safety. No exceptions, RTTI, recursion. |
+| All array indices bounds-checked. All return codes checked. `[[nodiscard]]`. |
+| No `printf` of untrusted data as format. |
+| Fixed-width integers. Explicit endianness in wire formats. |
+| Static analysis clean: `clang-tidy`, `cppcheck`, `-Wall -Wextra -Wconversion -Werror`. |
+| Host sanitizers (ASan, UBSan) on all `core/` tests. |
+| Fuzz decoders (`Frame`, `Advisory`, `model.bin`, `scenario.bin`) with libFuzzer on host. |
+
+### 14.4 Licence hygiene
+
+Do not commit SDP files, images, headers, binaries, licence keys. Repo holds scripts and instructions. Our code: Apache-2.0 or MIT `[choose]`. No tool or assistant credited as author/contributor anywhere.
+
+### 14.5 Security non-goals
+
+Secure boot, encrypted storage, TLS on loopback/VM link, remote attestation, penetration-test certification.
+
+---
+
+## 15. Test and evaluation
+
+### 15.1 Pyramid
+
+| Level | What | Where |
+|---|---|---|
+| Unit | FSM every edge, monotonicity property test, features vs NumPy, model parity, codecs, CRC, config parser | host, `core/` |
+| Fuzz | Decoders | host |
+| Integration | IPC, ring, pulses, `TimerTimeout`, HAM attach/restart, perms | QNX |
+| System | Scenarios S0-S9 | QNX + harness |
+| Non-functional | Jitter, inference time, 1-hour soak (no heap growth, no fd leak, no drift) | QNX |
+
+### 15.2 Anomaly evaluation
+
+| Output | Detail |
+|---|---|
+| Window-level | Precision, recall, F1, FPR at θ. ROC + PR plots. |
+| Per type | Recall for A1..A6. A5, A6 flagged "unseen". |
+| Event-level | Detected episodes / total. Detection delay from onset. No point-adjust inflation. |
+| **Lead time** | For drift/limit-crossing episodes: `t_hardlimit − t_first_alert`, for AI, EWMA, threshold. |
+| Cost | Inference µs p50/p99 on target. Model size bytes. |
+
+### 15.3 Recovery campaigns
+
+| Rule | Detail |
+|---|---|
+| N | ≥30 runs per scenario. Cold-start and warm-restart reported separately. |
+| Timeout | 10 s harness bound for T4. Test bound, not a promise. |
+| Stats | p50, p95, max, mean±sd, Wilson 95% CI for success rate. Keep all outliers. Show histogram. |
+| Observer effect | Campaign with and without `sentinel-mark` execute-action. Report both. |
+| Environment (`env.json`) | Host CPU/RAM/OS, QEMU version + accel (KVM/HVF/TCG), VM cpu/ram, SDP build, image hash, git SHA, config hash, seeds, host idle state. |
+| Labelling | Every table says "QEMU <arch>, not hardware". |
+
+### 15.4 Scenarios
+
+| ID | Pri | Action | Pass |
+|---|---|---|---|
+| S0 | P0 | No fault, 10 min | Baseline jitter + inference stats. |
+| S1 | P0 | `kill -9` AI | T4 reached. Safety misses = 0 `[H]`. |
+| S2 | P0 | SIGSEGV AI | Same. Core produced if dumper `[V-05]`. |
+| S3 | P0 | AI hang | Heartbeat condition fires. T4 reached. |
+| S4 | P0 | Kill AI twice in 5 s | Both recovered (re-arm proven `[V-09]`). |
+| S5 | P1 | Crash loop | QUARANTINED. Safety unaffected. |
+| S6 | P1 | Kill safety | Plant safe via dead-man. Safety back in SAFE. |
+| S7 | P0 | Hard-limit spike with AI dead | SAFE from rules only. |
+| S8 | P2 | Flood safety endpoint | Safety loop keeps deadlines. |
+| S9 | P1 | Corrupt `model.bin` | AI refuses. ai_health=LOST. No crash loop. |
+
+---
+
+## 16. Roadmap
+
+Assumes 28 days. If real deadline is shorter, drop P1 first, keep gates.
+
+### 16.1 Plan
+
+| Days | Work | Output |
+|---|---|---|
+| 1-2 | Licence, SDP, QEMU, SSH, hello, repo | **G0** |
+| 3 | HAM spike on dummy process: `[V-03][V-05][V-06][V-09]` | Proof or fallback |
+| 4 | IPC spike: pulse, `MsgSend`+`TimerTimeout`, shm ring, priorities `[V-07][V-08][V-12]` | Prototype |
+| 5 | Event ring + T0..T5 skeleton on dummy | Real timestamps |
+| 6-7 | Buffer + review | **G1** |
+| 8-9 | Datagen, split protocol, train, export, parity | `model.bin` + parity green |
+| 10-11 | C++ AI worker, features, inference on target | Scores on target |
+| 12-13 | Safety FSM in `core/`, unit + property tests, feeder | e2e without HAM |
+| 14 | Integration review | **G2** |
+| 15-16 | HAM integration real, restart, stamps | Flow C works |
+| 17 | Hang + segv + kill-twice, progress heartbeat | S1-S4 |
+| 18-19 | Harness + campaigns v0 | CSV |
+| 20-21 | Dashboard v0, bridge | **G3** |
+| 22 | P1: dead-man, safety restart, quarantine | S5, S6 |
+| 23 | Baselines + lead time | Table |
+| 24 | Kernel trace check, observer-effect run | Evidence |
+| 25 | Final campaigns | `results/final/` |
+| 26 | README, report, slides, video | Docs |
+| 27 | **Freeze** (T-3 days if deadline known) | Tag `demo-v1` |
+| 28 | Rehearse x3, clean-machine run | **G4** |
+
+### 16.2 Gates and kill criteria
+
+| Gate | Pass | If fail |
+|---|---|---|
+| G0 | `qcc` binary runs on QEMU via SSH | Day-2 stop. Fix env. Ask QNX community. Windows/Ubuntu switch. |
+| G1 | HAM restarts a dummy and timestamps exist | If HAM absent from image: build custom image. If still no: escalate; fallback = own supervisor **and say so**. |
+| G2 | feeder→AI→safety e2e, parity green | Drop IF → EWMA+threshold model. Keep exporter pipeline. |
+| G3 | S1-S4 automated, dashboard shows it | Drop dashboard to CLI. Keep campaigns. |
+| G4 | Clean-machine run by a second person | Fix docs. Never ship unrun docs. |
+
+### 16.3 Risks
+
+| ID | Risk | P | I | Mitigation |
+|---|---|---|---|---|
+| R1 | Licence delay | M | H | Request today. Eval licence fallback. |
+| R2 | HAM / dumper not in stock image | M | H | Spike day 3. Custom image. |
+| R3 | QEMU timing noise | H | M | Distributions, labelled, trace cross-check, RPi stretch. |
+| R4 | Scope creep (UI, aarch64) | H | H | Scope ladder §5. Freeze day 27. |
+| R5 | aarch64 emulation slow on x86 host | M | M | D3 rule. |
+| R6 | Team new to QNX | H | M | Spikes first. Official Getting Started guide. |
+| R7 | Live demo fails | M | H | Deterministic seeds, `demo.sh --dry`, recorded video, offline replay mode. |
+| R8 | Rules require hardware | L | H | Read rules day 1. RPi plan. |
+| R9 | Model overfits synthetic | M | M | Unseen types, baselines, honest report. |
+| R10 | Overclaiming safety | M | H | Claims policy §4.3. |
+| R11 | Priority inversion / starvation | M | M | Separate threads, trace, soak. |
+| R12 | Host OS unsupported | L | H | Use Ubuntu. |
+
+---
+
+## 17. Demo and submission
+
+### 17.1 Five-minute demo
+
+| Time | Show | Say |
+|---|---|---|
+| 0:00 | Problem slide | Analytics failure must not kill safety. |
+| 0:30 | Architecture diagram | AI advisory only. Dependency arrows to safety. |
+| 1:00 | Live: NORMAL, scores, loop jitter | Clean start by one command. |
+| 1:45 | Drift scenario | AI alerts at t_a, threshold would at t_h. Lead time shown. |
+| 2:30 | **Kill AI** | Waterfall T0..T5. Safety never stalled. |
+| 3:15 | Hang + kill twice | Progress heartbeat, re-arm. |
+| 3:45 | Kill safety (P1) | Dead-man, boots to SAFE. |
+| 4:15 | Results slide | N, p50/p95/max, CI, env. |
+| 4:45 | Limits | Not certified. QEMU. What we would do on hardware. |
+
+Fallbacks: recorded video, `demo.sh --replay` from saved events, printed report.
+
+### 17.2 Submission checklist (maps to proposal)
+
+| Proposal item | Our evidence |
+|---|---|
+| App runs on QNX, QNX core | §9.3, native IPC + HAM |
+| MVP from clean start, documented commands | `scripts/demo.sh`, README |
+| At least one failure scenario | S1-S4, S7 |
+| Numbers measured, repeatable, with conditions | `results/`, `env.json` |
+| README: setup, architecture, build/run, limits, team | §18 skeleton |
+| Final presentation: problem, why QNX, built, measurements | §17.1 |
+| Verify rules, licences, host, device vs QEMU | §13.4 #2, `[V-14]` |
+
+---
+
+## 18. Repo, standards, README
+
+```
+qnx-sentinel/
+  README.md  PRD.md  LICENSE  SECURITY.md
+  core/        portable logic + tests
+  qnx/         QNX shell (ipc, ham, timers, shm)
+  apps/        safety ai feeder plant bridge ctl hamcfg init mark
+  host/        datagen train dashboard harness report
+  scripts/     check_env mkimage deploy demo run_campaign
+  docs/        adr/ fmea.md hazard-log.md verification-register.md
+  results/     <date>/ report.md, *.csv, env.json, plots
+  models/      model.bin (generated), golden_vectors.bin, MANIFEST.sha256
+  .github/workflows/  host CI
+```
+
+README sections: what and why, 60-second demo GIF, prerequisites, setup (with `[V-nn]` outcomes), build/run, architecture, results (link), limitations, security notes, team contributions, licence note about QNX files.
+
+---
+
+## 19. Verification register (Week 1 spikes)
+
+Nothing tagged here is assumed true. Each gets a one-page result in `docs/verification-register.md`.
+
+| ID | Question | Expected | Fallback |
+|---|---|---|---|
+| V-01 | SDP 8.0 installs on chosen host; `qcc` cross-builds; host OS list matches | Yes on Ubuntu | Use Ubuntu |
+| V-02 | `mkqnximage` QEMU boots; SSH key-only; host reaches target | Yes | Fix libvirt bridge |
+| V-03 | `ham` in image. `CONDDEATH` fires for self-attached AI and for boot-session process. Restart works | Yes | Custom image; own supervisor, disclosed |
+| V-04 | Progress heartbeat misses when loop hangs and side thread lives | Yes | Heartbeat from loop only |
+| V-05 | `dumper` present; SIGSEGV → core → `CONDABNORMALDEATH` | Yes | Use `CONDDEATH` only |
+| V-06 | Kill `ham` → Guardian restarts it | Per HAM overview | Mark F7 "not demoed" |
+| V-07 | Priority behaviour on `MsgReceive`; separate advisory thread isolates ctl thread | Yes | Single-thread with bounded work |
+| V-08 | `name_attach` permission options; `_msg_info` uid/pid checks | Yes | Resource-manager style endpoint |
+| V-09 | Death condition re-armed after restart; second kill detected | Needs flag or re-create | Re-create conditions in restart wrapper |
+| V-10 | Kernel tracing tools available and capture process events | Yes | Skip trace check, say so |
+| V-11 | CMake toolchain vs QNX make; Rust target tier/toolchain needs | CMake ok; Rust tier-3 | Makefile + `qcc` |
+| V-12 | shm persistence in `/dev/shmem` across process restarts; `mlockall` for non-root | Yes | Root for init only |
+| V-13 | Which `procmgr_ability` each process needs | List small | Keep root for hamcfg only |
+| V-14 | Licence terms for hackathon + publishing numbers | OK | Ask organisers |
+| V-15 | Raspberry Pi BSP available for SDP 8.0 | Yes | Drop P2 |
+| V-16 | `TimerTimeout` bounds `MsgSend` as needed | Yes | Pulse-only AI→safety |
+
+---
+
+## 20. Resources, additions, open decisions
+
+### 20.1 Official / primary
+
+| Resource | Use |
+|---|---|
+| QNX SDP 8.0 docs: qnx.com/developers/docs/8.0/ | Everything |
+| HAM guide: `.../com.qnx.doc.ham/topic/about.html` | Entities, conditions, actions, Guardian, examples |
+| HAM API ref: `.../com.qnx.doc.ham/topic/hamapi_funcs.html` | `ham_attach_self`, `ham_condition`, `ham_action_restart`, `ham_heartbeat` |
+| Programmer's Guide, Processes chapter | Termination detection, privileges, `/proc` |
+| *Getting Started with the QNX OS* | Message passing, pulses, priorities |
+| System Security Guide | Hardening |
+| System Analysis Toolkit guide | Kernel tracing |
+| Quickstart + QSTI for QEMU guide | Image, host packages (Ubuntu 22.04/24.04) |
+| QNX Process Launch and Monitor Service guide | Alternative to HAM, for comparison slide |
+| QNX Toolkit for VS Code guide | IDE |
+| qnx.com/getqnx | Free non-commercial licence |
+
+### 20.2 Community / reference
+
+| Resource | Use |
+|---|---|
+| github.com/openqnx/oss wiki, "Base QEMU Images" | Practical mkqnximage + SSH recipes (community, verify) |
+| rustc platform support page, NTO/QNX | Only if Rust spike |
+| Liu, Ting, Zhou — *Isolation Forest* (2008) | Score formula for exporter |
+| scikit-learn `IsolationForest` docs/source | Parity reference |
+
+### 20.3 Additions beyond the proposal
+
+| # | Addition | Value |
+|---|---|---|
+| 1 | Monotonic-safety rule | Clear safety argument |
+| 2 | Dual liveness (HAM + safety timeout) | No single supervisor trust |
+| 3 | Progress heartbeat | Catches hangs |
+| 4 | Early-warning lead time metric | Justifies AI |
+| 5 | Baselines + unseen anomaly types | Honest ML claim |
+| 6 | Fault matrix beyond kill | Depth |
+| 7 | Plant dead-man + boot-into-SAFE | Covers "who watches safety" |
+| 8 | Portable core + host tests + fuzz | Quality signal |
+| 9 | T0..T5 + kernel trace cross-check | Credible timing |
+| 10 | Observer-effect run | Rare rigour |
+| 11 | FMEA-lite + hazard log | Safety culture |
+| 12 | Reproducibility pack (`env.json`, seeds, hashes) | G5 |
+| 13 | Offline demo + replay + video | Survive venue |
+| 14 | SBOM + gitleaks | Supply chain |
+
+### 20.4 Decisions needed from you
+
+| # | Question | Blocks |
+|---|---|---|
+| 1 | Hackathon deadline, team size, roles | Plan dates, README contributions |
+| 2 | Host OS + CPU (x86 or ARM, KVM/HVF available?) | D3 |
+| 3 | Licence status | G0 |
+| 4 | Rules: physical device required or QEMU accepted? | D4 |
+| 5 | Repo licence: MIT or Apache-2.0 | §14.4 |
+
+---
+
+## Appendix A — Design council record
+
+Method: `llm-council` skill. One model played five committed advisors (not five separate models). Roster chosen for domain.
+
+| Advisor | Stance |
+|---|---|
+| QNX Systems Architect | Use native QNX features. Make it elegant and buildable. |
+| Safety Engineer | Find what fails first. Demand independence + defined states. |
+| Hackathon Judge | Wants visible QNX use, live failure, honest numbers. |
+| Contrarian | Challenge the premise. |
+| Product Strategist | Is this the right story? What does it foreclose? |
+
+**Stage 1 (independent)**
+
+| Advisor | Position |
+|---|---|
+| Architect | C++ on QNX. Message passing + pulses + shm. HAM for supervision. Keep AI tiny. |
+| Safety | Safety must not depend on AI or HAM. Add dead-man. AI advisory only. Heartbeat must prove progress. |
+| Judge | Demo kill → recover with timeline. Real numbers with conditions. Do not oversell. |
+| Contrarian | Drop ML, use thresholds. Or write own supervisor, skip HAM. Or use Rust to stand out. |
+| Strategist | AI needs a reason: early warning. Measure lead time. Otherwise it is decoration. |
+
+**Stage 2 (anonymised peer review, compact)**
+
+| Finding | Outcome |
+|---|---|
+| Strongest view: "AI needs a reason" (lead time) | Adopted as G2. |
+| Contrarian "drop ML" | Partly adopted: baselines added, IF must beat them or report fails. |
+| Contrarian "no HAM" | Rejected. Proposal and judging centre on HAM. Added independent timeout for dual liveness. |
+| Contrarian "Rust" | Rejected for MVP. Tier and HAM API risk. |
+| Missing in first pass | Safety death, HAM death, restart storms, observer effect. All added. |
+| Safety vs Judge tension | Safety wants less demo risk; Judge wants more fault drama. Resolved: more fault types, all scripted + repeatable. |
+
+**Stage 3 (Chairman)**
+
+| Item | Verdict |
+|---|---|
+| Agreed | C++ native QNX. HAM. Advisory AI. Measure everything on target clock. Scope ladder. |
+| Split | Rust (rejected). ML vs thresholds (keep ML, force baseline comparison). aarch64 vs x86 first (host decides). |
+| Blind spots caught | Progress heartbeat. HAM death-detection limits. Re-arm after restart. Observer effect. QEMU not hardware. |
+| Recommendation | Build as specified. Day-3 HAM spike decides everything else. |
+| Next step | Request licence, then run Day-0 checklist §13.4. |
+
+## Appendix B — ADR index
+
+| ADR | Title | Status |
+|---|---|---|
+| 001 | C++17 on target, no Rust/Go in MVP | Accepted |
+| 002 | AI advisory and monotonic | Accepted |
+| 003 | Dual liveness: HAM + safety timeout | Accepted |
+| 004 | Shared-memory ring + pulse for feeder→AI | Accepted, `[V-07][V-12]` |
+| 005 | Isolation Forest exported to flat arrays | Accepted |
+| 006 | SSH-only control, one-way telemetry | Accepted |
+| 007 | Portable core + QNX shell | Accepted |
+| 008 | Progress-based heartbeat | Accepted, `[V-04]` |
+| 009 | FastAPI + WS dashboard | Accepted |
+| 010 | x86 vs aarch64 first by host | Accepted |
+
+Full ADR text in `docs/adr/` using Context / Decision / Options / Trade-offs / Consequences.

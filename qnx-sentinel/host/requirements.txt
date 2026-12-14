@@ -1,0 +1,6 @@
+numpy>=1.26,<2.3
+scikit-learn>=1.4,<1.7
+pandas>=2.2,<2.4
+matplotlib>=3.8,<3.11
+fastapi>=0.115,<0.120
+uvicorn>=0.30,<0.35

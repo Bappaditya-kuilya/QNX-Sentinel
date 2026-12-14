@@ -1,0 +1,12 @@
+build/
+data/
+models/*.bin
+models/*.json
+results/
+.venv/
+__pycache__/
+*.pyc
+*.img
+*.ifs
+*.lic
+*.key

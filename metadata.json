@@ -1,0 +1,6 @@
+{
+  "name": "QNX Sentinel",
+  "description": "AI-assisted predictive failure detection and autonomous HAM recovery console for QNX OS 8.0.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
